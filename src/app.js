@@ -2,13 +2,24 @@
 import express from "express";
 import cors from "cors";
 import { pool } from "./config/db.js";
+import companyRoutes from "./routes/company.routes.js";
+import customerRoutes from "./routes/customer.routes.js";
+import leadRoutes from "./routes/lead.routes.js";
+import followupRoutes from "./routes/followup.routes.js";
+
+
 
 const app = express();
 
 // Middleware
 app.use(cors());
 app.use(express.json({ limit: "10kb" }));
+app.use("/api/companies", companyRoutes);
+app.use("/api/customers", customerRoutes);
+app.use("/api/leads", leadRoutes);
+app.use("/api/follow-ups", followupRoutes);
 
+ 
 // Welcome route
 app.get("/", (req, res) => {
   res.json({
