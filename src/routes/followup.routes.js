@@ -1,105 +1,87 @@
-
-import express from "express";
+import { Router } from "express";
 import { pool } from "../config/db.js";
+import { asyncHandler } from "../utils/async-handler.js";
+import {
+  followUpSchema,
+  followUpStatusSchema,
+  uuidSchema
+} from "../validation/schemas.js";
 
-const router = express.Router();
+const router = Router();
 
-// POST /api/follow-ups
-router.post("/", async (req, res) => {
-  try {
-    const {
-      company_id,
-      lead_id,
-      due_at,
-      notes
-    } = req.body;
+router.get("/", asyncHandler(async (req, res) => {
+  const status = req.query.status;
+  const allowed = ["pending", "completed", "cancelled"];
 
-    const uuidRegex =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-    // Validate company ID
-    if (!company_id || !uuidRegex.test(company_id)) {
-      return res.status(400).json({
-        success: false,
-        message: "A valid company ID is required"
-      });
-    }
-
-    // Validate lead ID
-    if (!lead_id || !uuidRegex.test(lead_id)) {
-      return res.status(400).json({
-        success: false,
-        message: "A valid lead ID is required"
-      });
-    }
-
-    // Validate due date
-    if (!due_at || typeof due_at !== "string" ||
-        Number.isNaN(Date.parse(due_at))) {
-      return res.status(400).json({
-        success: false,
-        message: "A valid follow-up date is required"
-      });
-    }
-
-    // Validate notes
-    if (
-      notes !== undefined &&
-      notes !== null &&
-      typeof notes !== "string"
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Notes must be text"
-      });
-    }
-
-    if (notes && notes.length > 2000) {
-      return res.status(400).json({
-        success: false,
-        message: "Notes are too long"
-      });
-    }
-
-    // Create follow-up
-    const result = await pool.query(
-      `INSERT INTO follow_ups (
-        company_id,
-        lead_id,
-        due_at,
-        notes
-      )
-      VALUES ($1, $2, $3, $4)
-      RETURNING *`,
-      [
-        company_id,
-        lead_id,
-        new Date(due_at).toISOString(),
-        notes?.trim() || null
-      ]
-    );
-
-    return res.status(201).json({
-      success: true,
-      message: "Follow-up scheduled successfully",
-      follow_up: result.rows[0]
-    });
-
-  } catch (error) {
-    console.error("Follow-up creation error:", error.message);
-
-    if (error.code === "23503") {
-      return res.status(404).json({
-        success: false,
-        message: "Company or lead not found for this company"
-      });
-    }
-
-    return res.status(500).json({
+  if (status !== undefined && !allowed.includes(status)) {
+    return res.status(400).json({
       success: false,
-      message: "Unable to schedule follow-up"
+      message: "Invalid follow-up status"
     });
   }
-});
+
+  const values = [req.companyId];
+  let statusClause = "";
+
+  if (status) {
+    values.push(status);
+    statusClause = "AND status = $2";
+  }
+
+  const result = await pool.query(
+    `SELECT id, company_id, lead_id, due_at, status, notes, created_at
+     FROM follow_ups
+     WHERE company_id = $1 ${statusClause}
+     ORDER BY due_at ASC
+     LIMIT 500`,
+    values
+  );
+
+  return res.status(200).json({
+    success: true,
+    count: result.rowCount,
+    follow_ups: result.rows
+  });
+}));
+
+router.post("/", asyncHandler(async (req, res) => {
+  const input = followUpSchema.parse(req.body);
+
+  const result = await pool.query(
+    `INSERT INTO follow_ups (company_id, lead_id, due_at, notes)
+     VALUES ($1, $2, $3, $4)
+     RETURNING *`,
+    [req.companyId, input.lead_id, input.due_at, input.notes || null]
+  );
+
+  return res.status(201).json({
+    success: true,
+    message: "Follow-up scheduled successfully",
+    follow_up: result.rows[0]
+  });
+}));
+
+router.patch("/:id/status", asyncHandler(async (req, res) => {
+  const followUpId = uuidSchema.parse(req.params.id);
+  const input = followUpStatusSchema.parse(req.body);
+
+  const result = await pool.query(
+    `UPDATE follow_ups
+     SET status = $1
+     WHERE id = $2 AND company_id = $3
+     RETURNING *`,
+    [input.status, followUpId, req.companyId]
+  );
+
+  if (result.rowCount === 0) {
+    return res.status(404).json({ success: false, message: "Follow-up not found" });
+  }
+
+  return res.status(200).json({
+    success: true,
+    message: "Follow-up status updated successfully",
+    follow_up: result.rows[0]
+  });
+}));
 
 export default router;

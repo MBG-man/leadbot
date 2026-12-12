@@ -1,84 +1,36 @@
-
-import express from "express";
+import { Router } from "express";
 import { pool } from "../config/db.js";
+import { asyncHandler } from "../utils/async-handler.js";
+import { generateApiKey } from "../utils/api-key.js";
+import { companySchema } from "../validation/schemas.js";
 
-const router = express.Router();
+const router = Router();
 
-// POST /api/companies
-router.post("/", async (req, res) => {
-  try {
-    const { name, email, phone } = req.body;
+// Public signup endpoint. A high-entropy API key is generated for the company.
+// The raw key is returned once and is never stored in the database.
+router.post("/", asyncHandler(async (req, res) => {
+  const input = companySchema.parse(req.body);
+  const { key, hash, prefix } = generateApiKey();
 
-    // Validate required information
-    if (!name || typeof name !== "string" || !name.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Company name is required"
-      });
-    }
+  const result = await pool.query(
+    `INSERT INTO companies (name, email, phone, api_key_hash, api_key_prefix)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, name, email, phone, created_at, api_key_prefix`,
+    [
+      input.name,
+      input.email || null,
+      input.phone || null,
+      hash,
+      prefix
+    ]
+  );
 
-    // Validate optional fields
-    if (
-      (email !== undefined && email !== null && typeof email !== "string") ||
-      (phone !== undefined && phone !== null && typeof phone !== "string")
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Email and phone must be text"
-      });
-    }
-
-    const companyName = name.trim();
-    const companyEmail = email?.trim() || null;
-    const companyPhone = phone?.trim() || null;
-
-    if (companyName.length > 150) {
-      return res.status(400).json({
-        success: false,
-        message: "Company name is too long"
-      });
-    }
-
-    if (
-      companyEmail &&
-      (companyEmail.length > 255 ||
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(companyEmail))
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Please provide a valid email address"
-      });
-    }
-
-    if (companyPhone && companyPhone.length > 30) {
-      return res.status(400).json({
-        success: false,
-        message: "Phone number is too long"
-      });
-    }
-
-    // Save company in PostgreSQL
-    const result = await pool.query(
-      `INSERT INTO companies (name, email, phone)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, email, phone, created_at`,
-      [companyName, companyEmail, companyPhone]
-    );
-
-    return res.status(201).json({
-      success: true,
-      message: "Company registered successfully",
-      company: result.rows[0]
-    });
-
-  } catch (error) {
-    console.error("Company registration error:", error.message);
-
-    return res.status(500).json({
-      success: false,
-      message: "Unable to register company"
-    });
-  }
-});
+  return res.status(201).json({
+    success: true,
+    message: "Company registered. Save the API key securely; it will not be shown again.",
+    company: result.rows[0],
+    api_key: key
+  });
+}));
 
 export default router;
