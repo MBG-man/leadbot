@@ -1,6 +1,7 @@
 import test, { after, afterEach, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { generatePublicIntakeToken, hashPublicIntakeToken } from "../src/utils/public-intake-token.js";
 import app from "../src/app.js";
 import { pool } from "../src/config/db.js";
 
@@ -11,10 +12,19 @@ const leadId = "44444444-4444-4444-8444-444444444444";
 const followUpId = "55555555-5555-4555-8555-555555555555";
 const apiKey = `hvac_live_${"a".repeat(64)}`;
 const apiKeyHash = createHash("sha256").update(apiKey).digest("hex");
+const intakeToken = `hvac_intake_${"b".repeat(64)}`;
+const intakeTokenHash = hashPublicIntakeToken(intakeToken);
+const websiteOrigin = "https://www.example.com";
 let server;
 let baseUrl;
+let testClientIp;
+let trustProxySetting;
+let clientIpCounter = 20;
 
 beforeEach(async () => {
+  trustProxySetting = app.get("trust proxy");
+  app.set("trust proxy", 1);
+  testClientIp = `198.51.100.${clientIpCounter++}`;
   server = app.listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -25,6 +35,7 @@ afterEach(async () => {
   if (server?.listening) {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+  app.set("trust proxy", trustProxySetting);
 });
 
 after(async () => pool.end());
@@ -36,6 +47,50 @@ async function request(path, options = {}) {
 function authHeaders() {
   return { authorization: `Bearer ${apiKey}` };
 }
+
+function publicLead(payload = {}) {
+  return request("/api/public/leads", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: websiteOrigin, "x-forwarded-for": testClientIp },
+    body: JSON.stringify({
+      intake_token: intakeToken,
+      customer_name: "Jane Doe",
+      customer_email: "Jane@example.com",
+      customer_phone: "+1 (415) 555-0100",
+      service_type: "AC repair",
+      description: "The unit is blowing warm air",
+      urgency: "urgent",
+      ...payload
+    })
+  });
+}
+
+function mockIntakeClient({ matchedCustomerId = null, companyRows = [{ id: companyId, name: "Example HVAC", email: "owner@example.com" }] } = {}) {
+  const calls = [];
+  const client = {
+    async query(sql, values) {
+      calls.push({ sql, values });
+      if (sql.includes("FROM companies")) return { rowCount: companyRows.length, rows: companyRows };
+      if (sql.includes("FROM customers")) return { rowCount: matchedCustomerId ? 1 : 0, rows: matchedCustomerId ? [{ id: matchedCustomerId }] : [] };
+      if (sql.includes("INSERT INTO customers")) return { rowCount: 1, rows: [{ id: customerId }] };
+      if (sql.includes("INSERT INTO leads")) return { rowCount: 1, rows: [{ id: leadId, created_at: "2026-12-13T10:00:00Z" }] };
+      return { rowCount: null, rows: [] };
+    },
+    release() {}
+  };
+  mock.method(pool, "connect", async () => client);
+  return calls;
+}
+
+test("public intake tokens have high entropy and hashing never returns the raw token", () => {
+  const first = generatePublicIntakeToken();
+  const second = generatePublicIntakeToken();
+  assert.match(first.token, /^hvac_intake_[a-f0-9]{64}$/);
+  assert.match(first.hash, /^[a-f0-9]{64}$/);
+  assert.equal(first.hash, hashPublicIntakeToken(first.token));
+  assert.notEqual(first.token, first.hash);
+  assert.notEqual(first.token, second.token);
+});
 
 test("health endpoints do not require authentication and check the database", async () => {
   const query = mock.method(pool, "query", async () => ({ rowCount: 1, rows: [{ "?column?": 1 }] }));
@@ -117,6 +172,16 @@ test("lead creation, retrieval, listing and status updates stay tenant scoped", 
     if (sql.includes("WHERE l.id = $1")) return { rowCount: values[1] === companyId ? 1 : 0, rows: [{ id: leadId, company_id: companyId }] };
     return { rowCount: 1, rows: [{ id: leadId, company_id: values[0] }] };
   });
+  mock.method(pool, "connect", async () => ({
+    async query(sql, values) {
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rowCount: null, rows: [] };
+      if (sql.includes("FROM companies")) return { rowCount: 1, rows: [{ id: companyId, name: "Example HVAC", email: "owner@example.com" }] };
+      if (sql.includes("FROM customers")) return { rowCount: 1, rows: [{ id: customerId, name: "Person", email: "p@example.com", phone: null }] };
+      if (sql.includes("INSERT INTO leads")) return { rowCount: 1, rows: [{ id: leadId, company_id: companyId, customer_id: customerId, source: "website", urgency: "unknown", created_at: new Date().toISOString() }] };
+      return { rowCount: 1, rows: [] };
+    },
+    release() {}
+  }));
   const headers = { ...authHeaders(), "content-type": "application/json" };
   const created = await request("/api/leads", { method: "POST", headers, body: JSON.stringify({ customer_id: customerId }) });
   assert.equal(created.status, 201);
@@ -151,4 +216,228 @@ test("malformed JSON and unknown routes return safe client errors", async () => 
   const missing = await request("/not-a-route");
   assert.equal(missing.status, 404);
   assert.ok((await missing.json()).request_id);
+});
+
+test("public website intake creates a tenant customer and lead using only the intake token", async () => {
+  const calls = mockIntakeClient();
+  const response = await publicLead({ source: "website-form", metadata: { page: "/services/ac-repair", campaign: "summer" } });
+  assert.equal(response.status, 201);
+  const body = await response.json();
+  assert.equal(body.success, true);
+  assert.equal(body.lead.id, leadId);
+  assert.doesNotMatch(JSON.stringify(body), /hvac_(?:live|intake)_/);
+
+  const companyLookup = calls.find((call) => call.sql.includes("FROM companies"));
+  assert.deepEqual(companyLookup.values, [intakeTokenHash, websiteOrigin]);
+  assert.equal(companyLookup.values.includes(intakeToken), false);
+  assert.match(companyLookup.sql, /public_intake_token_hash = \$1/);
+  assert.match(companyLookup.sql, /\$2 = ANY\(public_intake_origins\)/);
+  assert.equal(calls.some((call) => call.sql.includes("INSERT INTO customers")), true);
+  const leadInsert = calls.find((call) => call.sql.includes("INSERT INTO leads"));
+  assert.equal(leadInsert.values[0], companyId);
+  assert.equal(leadInsert.values[1], customerId);
+  assert.equal(leadInsert.values[2], "website-form");
+  assert.deepEqual(JSON.parse(leadInsert.values[6]), { page: "/services/ac-repair", campaign: "summer" });
+  const outboxInsert = calls.find((call) => call.sql.includes("INSERT INTO webhook_event_outbox"));
+  assert.ok(outboxInsert);
+  const event = JSON.parse(outboxInsert.values[3]);
+  assert.equal(event.event_type, "lead.created");
+  assert.equal(event.lead.id, leadId);
+  assert.equal(event.company.notification_email, "owner@example.com");
+  assert.equal(calls.some((call) => call.sql.includes("company_id = $1") && call.sql.includes("FROM customers")), true);
+  const contactLocks = calls.filter((call) => call.sql.includes("pg_advisory_xact_lock"));
+  assert.ok(contactLocks.some((call) => call.values[0] === `${companyId}:+14155550100`));
+});
+
+test("public intake reuses a matching customer within the resolved tenant", async () => {
+  const calls = mockIntakeClient({ matchedCustomerId: customerId });
+  const response = await publicLead();
+  assert.equal(response.status, 201);
+  assert.equal(calls.some((call) => call.sql.includes("INSERT INTO customers")), false);
+  const leadInsert = calls.find((call) => call.sql.includes("INSERT INTO leads"));
+  assert.equal(leadInsert.values[1], customerId);
+  assert.equal(leadInsert.values[0], companyId);
+});
+
+test("concurrent matching phone submissions serialize before creating a customer", async () => {
+  const customers = [];
+  const lockTails = new Map();
+  let customerSequence = 0;
+  let leadSequence = 0;
+  let customerInserts = 0;
+  const acquiredKeys = [];
+
+  mock.method(pool, "connect", async () => {
+    const releaseLocks = [];
+    return {
+      async query(sql, values) {
+        if (sql === "BEGIN") return { rowCount: null, rows: [] };
+        if (sql === "COMMIT" || sql === "ROLLBACK") {
+          for (const release of releaseLocks.splice(0)) release();
+          return { rowCount: null, rows: [] };
+        }
+        if (sql.includes("FROM companies")) return { rowCount: 1, rows: [{ id: companyId }] };
+        if (sql.includes("pg_advisory_xact_lock")) {
+          const key = values[0];
+          acquiredKeys.push(key);
+          const previous = lockTails.get(key) ?? Promise.resolve();
+          let unlock;
+          const gate = new Promise((resolve) => { unlock = resolve; });
+          lockTails.set(key, previous.then(() => gate));
+          await previous;
+          releaseLocks.push(unlock);
+          return { rowCount: null, rows: [] };
+        }
+        if (sql.includes("FROM customers")) {
+          const [tenantId, email, phone] = values;
+          const matching = customers.find((customer) => customer.companyId === tenantId && (
+            (email && customer.email?.toLowerCase() === email) ||
+            (phone && customer.phone.replace(/[^0-9+]/g, "") === phone)
+          ));
+          return { rowCount: matching ? 1 : 0, rows: matching ? [{ id: matching.id }] : [] };
+        }
+        if (sql.includes("INSERT INTO customers")) {
+          customerInserts += 1;
+          const id = `mock-customer-${++customerSequence}`;
+          customers.push({ id, companyId: values[0], email: values[2], phone: values[3] });
+          return { rowCount: 1, rows: [{ id }] };
+        }
+        if (sql.includes("INSERT INTO leads")) {
+          return { rowCount: 1, rows: [{ id: `mock-lead-${++leadSequence}`, created_at: new Date().toISOString() }] };
+        }
+        return { rowCount: null, rows: [] };
+      },
+      release() {}
+    };
+  });
+
+  const [first, second] = await Promise.all([
+    publicLead({ customer_email: "one@example.com", customer_phone: "415/555-0100" }),
+    publicLead({ customer_email: "two@example.com", customer_phone: "4155550100" })
+  ]);
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.equal(customerInserts, 1);
+  assert.equal(leadSequence, 2);
+  assert.equal(acquiredKeys.filter((key) => key === `${companyId}:4155550100`).length, 2);
+});
+
+test("public intake rejects invalid fields and caller-selected company IDs", async () => {
+  const connect = mock.method(pool, "connect", async () => { throw new Error("must not connect"); });
+  assert.equal((await publicLead({ customer_name: "" })).status, 400);
+  assert.equal((await publicLead({ customer_email: "", customer_phone: "" })).status, 400);
+  assert.equal((await publicLead({ customer_email: "", customer_phone: "---" })).status, 400);
+  assert.equal((await publicLead({ company_id: otherCompanyId })).status, 400);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test("public intake rejects missing, invalid, or other-origin business identification", async () => {
+  const connect = mock.method(pool, "connect", async () => { throw new Error("must not connect"); });
+  const payload = { intake_token: intakeToken, customer_name: "Jane Doe", customer_phone: "123" };
+  const missingOrigin = await request("/api/public/leads", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+  assert.equal(missingOrigin.status, 404);
+  assert.equal((await publicLead({ intake_token: "invalid" })).status, 404);
+  assert.equal(connect.mock.callCount(), 0);
+
+  for (const origin of ["null", "not an origin", "https://www.example.com/path"]) {
+    const rejected = await request("/api/public/leads", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin, "x-forwarded-for": testClientIp },
+      body: JSON.stringify(payload)
+    });
+    assert.equal(rejected.status, 404);
+  }
+  assert.equal(connect.mock.callCount(), 0);
+  connect.mock.restore();
+
+  mockIntakeClient({ companyRows: [] });
+  const rejected = await request("/api/public/leads", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "https://attacker.example", "x-forwarded-for": testClientIp },
+    body: JSON.stringify(payload)
+  });
+  assert.equal(rejected.status, 404);
+});
+
+test("public intake rolls back customer creation when lead insertion fails", async () => {
+  const calls = [];
+  const client = {
+    async query(sql, values) {
+      calls.push({ sql, values });
+      if (sql.includes("FROM companies")) return { rowCount: 1, rows: [{ id: companyId }] };
+      if (sql.includes("FROM customers")) return { rowCount: 0, rows: [] };
+      if (sql.includes("INSERT INTO customers")) return { rowCount: 1, rows: [{ id: customerId }] };
+      if (sql.includes("INSERT INTO leads")) throw Object.assign(new Error("private db error"), { code: "XX000" });
+      return { rowCount: null, rows: [] };
+    },
+    release() { calls.push({ sql: "RELEASE" }); }
+  };
+  mock.method(pool, "connect", async () => client);
+  const response = await publicLead();
+  assert.equal(response.status, 500);
+  assert.doesNotMatch(await response.text(), /private db error/);
+  assert.equal(calls.some((call) => call.sql === "ROLLBACK"), true);
+  assert.equal(calls.some((call) => call.sql === "COMMIT"), false);
+  assert.equal(calls.at(-1).sql, "RELEASE");
+});
+
+test("public intake rolls back lead when outbox insertion fails", async () => {
+  const calls = [];
+  const client = {
+    async query(sql, values) {
+      calls.push({ sql, values });
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rowCount: null, rows: [] };
+      if (sql.includes("FROM companies")) return { rowCount: 1, rows: [{ id: companyId, name: "Example HVAC", email: "owner@example.com" }] };
+      if (sql.includes("FROM customers")) return { rowCount: 0, rows: [] };
+      if (sql.includes("INSERT INTO customers")) return { rowCount: 1, rows: [{ id: customerId }] };
+      if (sql.includes("INSERT INTO leads")) return { rowCount: 1, rows: [{ id: leadId, source: "website", urgency: "unknown", created_at: new Date().toISOString() }] };
+      if (sql.includes("INSERT INTO webhook_event_outbox")) throw Object.assign(new Error("outbox failed"), { code: "XX000" });
+      return { rowCount: 1, rows: [] };
+    },
+    release() {}
+  };
+  mock.method(pool, "connect", async () => client);
+  const response = await publicLead();
+  assert.equal(response.status, 500);
+  assert.equal(calls.some((call) => call.sql === "ROLLBACK"), true);
+  assert.equal(calls.some((call) => call.sql === "COMMIT"), false);
+});
+
+test("public intake database failures return a safe error", async () => {
+  mock.method(pool, "connect", async () => { throw Object.assign(new Error("private database detail"), { code: "XX000" }); });
+  const response = await publicLead();
+  assert.equal(response.status, 500);
+  assert.doesNotMatch(await response.text(), /private database detail/);
+});
+
+test("public intake honeypot suppresses obvious bot submissions", async () => {
+  const connect = mock.method(pool, "connect", async () => { throw new Error("honeypot must stop before database"); });
+  const response = await publicLead({ website: "https://spam.example" });
+  assert.equal(response.status, 202);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test("public intake is rate limited", async () => {
+  mock.method(pool, "connect", async () => { throw new Error("not reached after invalid token format"); });
+  const oldTrustProxy = app.get("trust proxy");
+  app.set("trust proxy", 1);
+  try {
+    let limitedResponse;
+    for (let attempt = 0; attempt < 11; attempt += 1) {
+      limitedResponse = await request("/api/public/leads", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: websiteOrigin, "x-forwarded-for": "198.51.100.10" },
+        body: JSON.stringify({ intake_token: "bad-token", customer_name: "Jane Doe", customer_phone: "123" })
+      });
+    }
+    assert.equal(limitedResponse.status, 429);
+    const otherClient = await request("/api/public/leads", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: websiteOrigin, "x-forwarded-for": "198.51.100.11" },
+      body: JSON.stringify({ intake_token: "bad-token", customer_name: "Jane Doe", customer_phone: "123" })
+    });
+    assert.equal(otherClient.status, 404);
+  } finally {
+    app.set("trust proxy", oldTrustProxy);
+  }
 });

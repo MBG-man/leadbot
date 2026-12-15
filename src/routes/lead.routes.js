@@ -2,6 +2,7 @@ import { Router } from "express";
 import { pool } from "../config/db.js";
 import { asyncHandler } from "../utils/async-handler.js";
 import { leadSchema, leadStatusSchema, uuidSchema } from "../validation/schemas.js";
+import { buildLeadCreatedEvent, enqueueLeadCreatedEvent } from "../utils/lead-event.js";
 
 const router = Router();
 
@@ -55,8 +56,19 @@ router.get("/:id", asyncHandler(async (req, res) => {
 
 router.post("/", asyncHandler(async (req, res) => {
   const input = leadSchema.parse(req.body);
-
-  const result = await pool.query(
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const companyResult = await client.query("SELECT id, name, email FROM companies WHERE id = $1", [req.companyId]);
+    const customerResult = await client.query(
+      `SELECT id, name, email, phone FROM customers WHERE id = $1 AND company_id = $2`,
+      [input.customer_id, req.companyId]
+    );
+    if (!companyResult.rowCount || !customerResult.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ success: false, message: "The referenced record was not found for this company" });
+    }
+    const result = await client.query(
     `INSERT INTO leads (
        company_id, customer_id, source, service_type, description, urgency
      )
@@ -69,14 +81,19 @@ router.post("/", asyncHandler(async (req, res) => {
       input.service_type || null,
       input.description || null,
       input.urgency
-    ]
-  );
+    ]);
+    await enqueueLeadCreatedEvent(client, buildLeadCreatedEvent({ company: companyResult.rows[0], customer: customerResult.rows[0], lead: result.rows[0] }));
+    await client.query("COMMIT");
 
-  return res.status(201).json({
+    return res.status(201).json({
     success: true,
     message: "Lead created successfully",
     lead: result.rows[0]
-  });
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally { client.release(); }
 }));
 
 router.patch("/:id/status", asyncHandler(async (req, res) => {

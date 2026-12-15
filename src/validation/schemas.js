@@ -55,3 +55,25 @@ export const followUpStatusSchema = z.object({
   company_id: uuidSchema.optional(),
   status: z.enum(["pending", "completed", "cancelled"])
 }).strict();
+
+export const publicLeadSchema = z.object({
+  intake_token: z.string().min(1).max(80),
+  customer_name: z.string().trim().min(1).max(150),
+  customer_email: z.string().trim().email().max(255).optional().or(z.literal("")),
+  customer_phone: z.string().trim().max(30).refine((value) => value === "" || /\d/.test(value), "Phone number must contain a digit").optional(),
+  service_type: z.string().trim().max(100).optional().or(z.literal("")),
+  description: z.string().trim().max(5000).optional().or(z.literal("")),
+  urgency: z.enum(["unknown", "standard", "urgent"]).default("unknown"),
+  source: z.string().trim().min(1).max(50).default("website"),
+  metadata: z.record(z.string().max(100), z.union([
+    z.string().max(1000),
+    z.number().finite(),
+    z.boolean(),
+    z.null()
+  ])).optional(),
+  // Add this as an empty hidden field to website forms. Bots often populate it.
+  website: z.string().max(200).optional().default("")
+}).strict().refine(
+  (value) => Boolean(value.customer_email) || Boolean(value.customer_phone),
+  { message: "Provide at least an email address or phone number" }
+);

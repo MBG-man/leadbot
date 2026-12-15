@@ -4,6 +4,7 @@ import { z } from "zod";
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
   DATABASE_URL: z.string().url().refine((value) => {
     const protocol = new URL(value).protocol;
     return protocol === "postgres:" || protocol === "postgresql:";
@@ -20,7 +21,14 @@ const envSchema = z.object({
           return;
         }
       }
-    })
+  }),
+  N8N_WEBHOOK_URL: z.string().url().optional(),
+  N8N_WEBHOOK_SECRET: z.string().min(1).optional(),
+  OUTBOX_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(100).default(8),
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(300000).default(5000),
+  OUTBOX_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(120000).default(10000),
+  OUTBOX_LEASE_MS: z.coerce.number().int().min(1000).max(600000).default(30000),
+  OUTBOX_SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(15000)
 });
 
 const parsed = envSchema.safeParse(process.env);
