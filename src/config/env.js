@@ -1,11 +1,16 @@
-import "dotenv/config";
 import { z } from "zod";
+
+if (typeof process !== "undefined" && process.versions?.node && !globalThis.__CF_WORKER__) {
+  const dotenv = await import("dotenv");
+  dotenv.config();
+}
 
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(10).default(0),
-  DATABASE_URL: z.string().url().refine((value) => {
+  DATABASE_URL: z.string().url().optional().refine((value) => {
+    if (!value) return true;
     const protocol = new URL(value).protocol;
     return protocol === "postgres:" || protocol === "postgresql:";
   }, "DATABASE_URL must use PostgreSQL"),
@@ -31,14 +36,19 @@ const envSchema = z.object({
   OUTBOX_SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(15000)
 });
 
-const parsed = envSchema.safeParse(process.env);
+export function parseEnv(source = typeof process !== "undefined" ? process.env : {}) {
+  if (!source.HYPERDRIVE && !source.DATABASE_URL) {
+    throw new Error("DATABASE_URL is required outside Cloudflare Hyperdrive");
+  }
+  const parsed = envSchema.safeParse(source);
 
-if (!parsed.success) {
-  console.error("Invalid environment configuration:", parsed.error.flatten().fieldErrors);
-  process.exit(1);
+  if (!parsed.success) {
+    throw new Error(`Invalid environment configuration: ${JSON.stringify(parsed.error.flatten().fieldErrors)}`);
+  }
+  return parsed.data;
 }
 
-export const env = parsed.data;
+export const env = parseEnv(globalThis.__CF_WORKER_BINDINGS__ ?? undefined);
 
 export const allowedOrigins = env.CORS_ORIGINS
   .split(",")

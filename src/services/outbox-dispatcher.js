@@ -10,8 +10,8 @@ const SHUTDOWN_TIMEOUT_MS = env.OUTBOX_SHUTDOWN_TIMEOUT_MS;
 
 export function retryDelay(attempt) { return Math.min(60 * 60 * 1000, 1000 * 2 ** Math.max(0, attempt - 1)); }
 
-export async function dispatchOutboxBatch({ fetchImpl = fetch, workerId = randomUUID(), signal } = {}) {
-  const client = await pool.connect();
+export async function dispatchOutboxBatch({ fetchImpl = fetch, workerId = randomUUID(), signal, database = pool } = {}) {
+  const client = await database.connect();
   let event;
   try {
     await client.query("BEGIN");
@@ -59,13 +59,13 @@ export async function dispatchOutboxBatch({ fetchImpl = fetch, workerId = random
   finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); }
 
   if (!errorMessage) {
-    await pool.query(`UPDATE webhook_event_outbox
+    await database.query(`UPDATE webhook_event_outbox
       SET status = 'delivered', delivered_at = NOW(), last_error = NULL,
           locked_by = NULL, locked_until = NULL, next_attempt_at = NOW()
       WHERE event_id = $1 AND locked_by = $2 AND status = 'processing'`, [event.event_id, workerId]);
   } else {
     const status = event.attempt_count >= MAX_ATTEMPTS ? "failed" : "pending";
-    await pool.query(`UPDATE webhook_event_outbox
+    await database.query(`UPDATE webhook_event_outbox
       SET status = $2,
           next_attempt_at = CASE WHEN $2 = 'pending' THEN NOW() + ($3 * INTERVAL '1 millisecond') ELSE NOW() END,
           last_error = $4, locked_by = NULL, locked_until = NULL

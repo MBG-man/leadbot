@@ -1,7 +1,39 @@
 node_modules/
+
+# Local configuration and environment secrets
 .env
 .env.*
 !.env.example
+
+# Credentials, private keys, certificates, and service-account files
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.crt
+*.cer
+credentials.json
+service-account*.json
+secrets.json
+secrets.*
+*-credentials.json
+
+# Local databases, exports, and backups
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql.bak
+*.backup
+
+# Logs and local runtime artifacts
 npm-debug.log*
+*.log
+logs/
+tmp/
+temp/
+.cache/
+.nyc_output/
 .DS_Store
 coverage/
